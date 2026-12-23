@@ -1,10 +1,10 @@
-# ALL NEWS
+# BERITA
 
 Arsip berita pribadi berbasis Cloudflare Workers + D1 + Cron. Tidak menggunakan layanan AI berbayar.
 
 ## Resource Cloudflare
-- Worker: `all-news-archive`
-- D1: `all-news-archive`
+- Worker: `berita`
+- D1: `berita`
 - Binding D1: `DB`
 - Cron: `*/30 * * * *`
 

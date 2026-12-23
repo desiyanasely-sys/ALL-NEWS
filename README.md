@@ -73,7 +73,7 @@ Geopolitik:
 - Al Jazeera English: https://www.aljazeera.com/xml/rss/all.xml
 - NPR World: https://feeds.npr.org/1004/rss.xml
 - CNN Indonesia Internasional: https://www.cnnindonesia.com/internasional/rss
-- ANTARA Dunia - Internasional: https://www.antaranews.com/rss/dunia-internasional.xml
+- ANTARA News Terkini: https://www.antaranews.com/rss/terkini
 
 Sebelum digunakan, jalankan tiga tombol uji RSS di panel pemilik. Feed berhasil diaktifkan, feed gagal dinonaktifkan, dan setiap hasil dicatat di `rss_logs`.
 

@@ -88,7 +88,7 @@ async function readLimited(response) {
 async function fetchFeed(url) {
   const started = Date.now();
   const response = await fetch(url, {
-    headers: { "accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5", "user-agent": "AllNewsArchive/1.0 (+RSS reader)" },
+    headers: { "accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5", "user-agent": "BERITA/1.0 (+RSS reader)" },
     signal: AbortSignal.timeout(10000), redirect: "follow"
   });
   if (!response.ok) throw new Error("HTTP " + response.status);
@@ -316,7 +316,7 @@ const PAGE = [
 '<section class="intro"><h2>Berita penting, satu tempat.</h2><p>Arsip judul dan cuplikan pendek dari media pilihan. Berita serupa dikelompokkan dan dihitung jumlah medianya.</p></section>',
 '<nav class="tabs" aria-label="Kategori"><button class="tab active" data-category="kripto">Kripto</button><button class="tab" data-category="finansial">Finansial</button><button class="tab" data-category="geopolitik">Geopolitik</button></nav>',
 '<div class="toolbar"><span id="count" class="muted">Memuat berita…</span><div><button id="adminToggle" class="btn">Mode pemilik</button> <button id="refresh" class="btn">↻ Muat ulang</button></div></div>',
-'<section id="adminPanel" class="admin-panel"><strong>Panel pemilik</strong><p class="muted">Kunci admin hanya disimpan sementara di halaman ini dan tidak ditulis ke database browser.</p><button id="test0" class="btn primary">Uji RSS 1–3</button><button id="test1" class="btn">Uji RSS 4–6</button><button id="test2" class="btn">Uji RSS 7–9</button><div id="adminResult" class="admin-result"></div></section>',
+'<section id="adminPanel" class="admin-panel"><strong>Panel pemilik</strong><p class="muted">Kunci admin hanya disimpan sementara di halaman ini dan tidak ditulis ke database browser.</p><button id="test0" class="btn primary">Uji RSS 1–3</button><button id="test1" class="btn">Uji RSS 4–6</button><button id="test2" class="btn">Uji RSS 7–9</button><button id="runOnce" class="btn primary">Jalankan 1 batch</button><div id="adminResult" class="admin-result"></div></section>',
 '<section id="feedlist" class="feedlist"><div class="spinner">Memuat arsip berita…</div></section><footer class="foot">Waktu ditampilkan dalam WIB · Cuplikan dibatasi · Artikel tetap di situs penerbit</footer></main>',
 '<script>',
 'let category="kripto";let adminKey="";let adminOn=false;const labels={kripto:"KRIPTO",finansial:"FINANSIAL",geopolitik:"GEOPOLITIK"};',
@@ -329,8 +329,9 @@ const PAGE = [
 'document.getElementById("refresh").addEventListener("click",function(){load();status();});',
 'document.getElementById("adminToggle").addEventListener("click",function(){if(!adminOn){const k=window.prompt("Masukkan kunci pemilik untuk koreksi kategori dan uji RSS:");if(!k)return;adminKey=k;adminOn=true;document.body.classList.add("admin-on");this.textContent="Keluar mode pemilik";load();}else{adminKey="";adminOn=false;document.body.classList.remove("admin-on");this.textContent="Mode pemilik";load();}});',
 'document.getElementById("feedlist").addEventListener("change",async function(e){const id=e.target.dataset.correct;if(!id)return;if(!adminKey){alert("Aktifkan mode pemilik terlebih dahulu.");return;}try{const r=await fetch("/admin/category",{method:"POST",headers:{"content-type":"application/json","x-admin-key":adminKey},body:JSON.stringify({group_id:Number(id),category:e.target.value})});const d=await r.json();if(!r.ok)throw new Error(d.error||"Gagal");alert("Kategori berhasil dikoreksi.");load();}catch(err){alert("Koreksi gagal: "+err.message);}});',
-'async function testBatch(n){if(!adminKey){alert("Aktifkan mode pemilik terlebih dahulu.");return;}const out=document.getElementById("adminResult");out.textContent="Menguji feed…";try{const r=await fetch("/admin/test-feeds?batch="+n,{headers:{"x-admin-key":adminKey},cache:"no-store"});const d=await r.json();if(!r.ok)throw new Error(d.error||"Gagal");out.textContent=JSON.stringify(d.results,null,2);}catch(e){out.textContent="Gagal: "+e.message;}}',
-'document.getElementById("test0").addEventListener("click",function(){testBatch(0)});document.getElementById("test1").addEventListener("click",function(){testBatch(1)});document.getElementById("test2").addEventListener("click",function(){testBatch(2)});',
+'async function testBatch(n){if(!adminKey){alert("Aktifkan mode pemilik terlebih dahulu.");return;}const out=document.getElementById("adminResult");out.textContent="Menguji feed…";try{const r=await fetch("/admin/test-feeds?batch="+n,{headers:{"x-admin-key":adminKey},cache:"no-store"});const d=await r.json();if(!r.ok)throw new Error(d.error||"Gagal");out.textContent=JSON.stringify(d.results,null,2);}catch(e){out.textContent="Gagal: "+e.message;}}
+async function runOnce(){if(!adminKey){alert("Aktifkan mode pemilik terlebih dahulu.");return;}const out=document.getElementById("adminResult");out.textContent="Menjalankan satu batch (maksimal tiga feed)…";try{const r=await fetch("/admin/run-once",{method:"POST",headers:{"x-admin-key":adminKey},cache:"no-store"});const d=await r.json();if(!r.ok)throw new Error(d.error||"Gagal");out.textContent=JSON.stringify(d,null,2);}catch(e){out.textContent="Gagal: "+e.message;}}',
+'document.getElementById("test0").addEventListener("click",function(){testBatch(0)});document.getElementById("test1").addEventListener("click",function(){testBatch(1)});document.getElementById("test2").addEventListener("click",function(){testBatch(2)});document.getElementById("runOnce").addEventListener("click",runOnce);',
 'load();status();setInterval(function(){load();status()},60000);',
 '</script></body></html>'
 ].join("");
@@ -358,6 +359,12 @@ export default {
       if (url.pathname === "/admin/test-feeds" && request.method === "GET") {
         if (!(await adminAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
         return json(await testFeedBatch(env, url.searchParams.get("batch")));
+      }
+      if (url.pathname === "/admin/run-once" && request.method === "POST") {
+        if (!(await adminAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
+        const result = await runIngestion(env);
+        const counts = await env.DB.prepare("SELECT category,COUNT(*) AS groups_count,COALESCE(SUM(media_count),0) AS media_mentions FROM news_groups GROUP BY category ORDER BY category").all();
+        return json({ result, counts: counts.results || [] });
       }
       if (url.pathname === "/admin/test-feeds") return json({ error: "Metode tidak diizinkan" }, 405);
       return text("Not Found", 404);

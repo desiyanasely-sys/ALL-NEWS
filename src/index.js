@@ -189,6 +189,7 @@ async function ingestSource(env, source, groups) {
     return { source: source.name, status: "success", fetched: items.length, added };
   } catch (error) {
     await logSource(env, source.id, "error", null, 0, Date.now() - start, error.message || error);
+    await env.DB.prepare("UPDATE rss_sources SET is_active=0 WHERE id=?").bind(source.id).run();
     return { source: source.name, status: "error", error: String(error.message || error) };
   }
 }

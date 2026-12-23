@@ -64,7 +64,7 @@ function parseFeed(xml) {
     const url = (xmlLink(block) || xmlTag(block, ["guid", "id"])).trim();
     const dateRaw = xmlTag(block, ["pubDate", "published", "updated", "dc:date"]);
     const parsed = Date.parse(dateRaw);
-    return { title, snippet, url, publishedAt: Number.isFinite(parsed) ? new Date(parsed).toISOString() : nowIso() };
+    return { title, snippet, url, publishedAt: Number.isFinite(parsed) ? new Date(parsed).toISOString() : null };
   }).filter(item => item.title && item.url && /^https?:\/\//i.test(item.url));
 }
 async function readLimited(response) {
@@ -320,7 +320,7 @@ const PAGE = [
 '<section id="feedlist" class="feedlist"><div class="spinner">Memuat arsip berita…</div></section><footer class="foot">Waktu ditampilkan dalam WIB · Cuplikan dibatasi · Artikel tetap di situs penerbit</footer></main>',
 '<script>',
 'let category="kripto";let adminKey="";let adminOn=false;const labels={kripto:"KRIPTO",finansial:"FINANSIAL",geopolitik:"GEOPOLITIK"};',
-'function esc(v){return String(v||"").replace(/[&<>"\\x27]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","\\x27":"&#39;"}[c]})}',
+'function esc(v){return String(v||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}',
 'function fmt(v){if(!v)return "Waktu belum tersedia";try{return new Intl.DateTimeFormat("id-ID",{timeZone:"Asia/Jakarta",day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit",hour12:false}).format(new Date(v)).replace(/\\./g,":")+" WIB"}catch(e){return ""}}',
 'function render(items){const root=document.getElementById("feedlist");document.getElementById("count").textContent=items.length+" kelompok berita";if(!items.length){root.innerHTML="<div class=\\"empty\\">Belum ada berita dalam kategori ini.<br>Arsip akan terisi setelah feed RSS lolos pengujian dan jadwal berjalan.</div>";return;}root.innerHTML=items.map(function(x){const sources=(x.sources||"").split(",").filter(Boolean);const link=(x.links||"").split(",")[0]||"#";return "<article class=\\"card\\"><div class=\\"meta\\"><span class=\\"pill\\">"+labels[x.category]+"</span><span>"+esc(fmt(x.latest_published_at))+"</span></div><h3>"+esc(x.title)+"</h3><p class=\\"snippet\\">"+esc(x.snippet)+"</p><div class=\\"sources\\"><span>"+esc(sources.join(" · "))+"</span><span class=\\"media\\">"+Number(x.media_count||sources.length)+" MEDIA</span></div><div style=\\"margin-top:10px\\"><a class=\\"open\\" href=\\""+esc(link)+"\\" target=\\"_blank\\" rel=\\"noopener\\">Buka berita asli ↗</a></div>"+(adminOn?"<div class=\\"correction\\"><span class=\\"muted\\">Koreksi kategori</span><select data-correct=\\""+x.id+"\\"><option value=\\"kripto\\" "+(x.category==="kripto"?"selected":"")+">Kripto</option><option value=\\"finansial\\" "+(x.category==="finansial"?"selected":"")+">Finansial</option><option value=\\"geopolitik\\" "+(x.category==="geopolitik"?"selected":"")+">Geopolitik</option></select></div>":"")+"</article>";}).join("");}',
 'async function load(){const root=document.getElementById("feedlist");root.innerHTML="<div class=\\"spinner\\">Memuat arsip berita…</div>";try{const r=await fetch("/api/news?category="+encodeURIComponent(category)+"&limit=60",{cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);const data=await r.json();render(data.items||[]);document.getElementById("updated").textContent="Update "+(data.last_update_wib||"belum tersedia");}catch(e){root.innerHTML="<div class=\\"empty\\">Gagal memuat data: "+esc(e.message)+"</div>";}}',

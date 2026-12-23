@@ -3,6 +3,105 @@ const MAX_FEED_BYTES = 900000;
 const MAX_ITEMS_PER_FEED = 25;
 const RETENTION_DAYS = 90;
 
+const TRANSLATION_MODEL = "@cf/aisingapore/gemma-sea-lion-v4-27b-it";
+const TRANSLATION_MAX_DAILY_NEURONS = 8500;
+const TRANSLATION_BATCH_SIZE = 12;
+const TRANSLATION_PROMPT = "Anda adalah penerjemah berita profesional bahasa Inggris ke bahasa Indonesia. Terjemahkan seluruh judul dan cuplikan secara setia, ringkas, dan alami. Jangan membiarkan kalimat bahasa Inggris utuh tanpa diterjemahkan kecuali nama diri atau istilah teknis. Jangan menambah, mengurangi, atau menafsirkan fakta. Pertahankan persis ejaan nama orang, nama perusahaan/organisasi, tempat, merek, simbol/ticker/koin, nama produk, dan semua angka, tanggal, persentase, nominal, satuan, rasio, rentang, serta nomor. Jangan menerjemahkan istilah teknis/keuangan seperti Bitcoin, ETF, staking, funding rate, blockchain, token, open interest, dan US LNG. Jangan hilangkan tingkat kepastian, atribusi, atau tuduhan: alleged/allegedly/suspected menjadi diduga/dugaan/dicurigai; claims/claimed menjadi mengklaim; says/said menjadi mengatakan/menyebut; reportedly menjadi dilaporkan; unconfirmed/not confirmed menjadi belum dikonfirmasi; according to menjadi menurut; accused/accuses menjadi dituduh/menuduh. Kembalikan hanya JSON valid dengan dua string: title dan snippet.";
+function numberTokens(value) { return String(value || "").match(/\d[\d.,]*(?:%|x)?/gi) || []; }
+function translationNumbersMatch(original, translated) {
+  const a = numberTokens(original), b = numberTokens(translated);
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+function translationCaveatsMatch(original, translated) {
+  const checks = [
+    [/\b(?:alleged|allegedly|suspected|suspicion)\b/i, /\b(?:diduga|dugaan|dicurigai)\b/i],
+    [/\b(?:claim|claims|claimed|claiming)\b/i, /\b(?:mengklaim|klaim)\b/i],
+    [/\b(?:says|said|say)\b/i, /\b(?:mengatakan|menyebut|ujar|kata)\b/i],
+    [/\b(?:reportedly|reported)\b/i, /\b(?:dilaporkan|menurut laporan)\b/i],
+    [/\b(?:unconfirmed|not confirmed|has not been confirmed)\b/i, /\b(?:belum dikonfirmasi|belum terkonfirmasi)\b/i],
+    [/\baccording to\b/i, /\bmenurut\b/i],
+    [/\b(?:accused|accuses|accusing)\b/i, /\b(?:dituduh|menuduh)\b/i]
+  ];
+  return checks.every(([src, dst]) => !src.test(original) || dst.test(translated));
+}
+function translationChanged(original, translated) {
+  const normalize = value => String(value || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  return normalize(original) !== normalize(translated);
+}
+function parseTranslationOutput(result) {
+  let value = result && (result.response || result.output_text || result.translated_text || result.text || (result.choices && result.choices[0] && result.choices[0].message && result.choices[0].message.content));
+  if (typeof value !== "string") return null;
+  const cleaned = value.replace(/^\`\`\`(?:json)?\s*/i, "").replace(/\s*\`\`\`$/i, "").trim();
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed.title === "string" && typeof parsed.snippet === "string") return { title: parsed.title.trim(), snippet: parsed.snippet.trim() };
+  } catch {}
+  const title = cleaned.match(/(?:^|\n)\s*Judul\s*:\s*([^\n]+)/i);
+  const snippet = cleaned.match(/(?:^|\n)\s*Cuplikan\s*:\s*([\s\S]*)/i);
+  return title && snippet ? { title: title[1].trim(), snippet: snippet[1].trim() } : null;
+}
+async function dailyNeuronsUsed(env) {
+  const day = new Date().toISOString().slice(0, 10), key = "workers_ai_neurons_" + day;
+  const row = await env.DB.prepare("SELECT value FROM app_settings WHERE key=?").bind(key).first();
+  return { key, used: Number(row && row.value || 0) };
+}
+async function callTranslationModel(env, title, snippet, retry) {
+  const budget = await dailyNeuronsUsed(env);
+  if (budget.used >= TRANSLATION_MAX_DAILY_NEURONS - 100) return { paused: true, reason: "daily-soft-limit" };
+  const system = TRANSLATION_PROMPT + (retry ? " Percobaan ulang tunggal: hasil sebelumnya tidak lolos pemeriksaan. Terjemahkan kalimat umum sepenuhnya; pertahankan seluruh angka dan kata penanda ketidakpastian/atribusi persis maknanya. Jangan mengubah angka menjadi kata." : "");
+  const result = await env.AI.run(TRANSLATION_MODEL, {
+    messages: [{ role: "system", content: system }, { role: "user", content: JSON.stringify({ title, snippet }) }],
+    max_tokens: 320, temperature: 0
+  });
+  const neurons = Number(result && result.usage && result.usage.neurons || 0) || 60;
+  await env.DB.prepare("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES(?,?,?)")
+    .bind(budget.key, String(budget.used + neurons), nowIso()).run();
+  return { translated: parseTranslationOutput(result), neurons, paused: false };
+}
+async function translateGroup(env, group) {
+  if (["translated", "native", "untranslated"].includes(group.translation_status)) return { status: group.translation_status };
+  const original = group.title + " " + (group.snippet || "");
+  const valid = result => result && result.title && typeof result.snippet === "string" &&
+    translationChanged(group.title, result.title) &&
+    (!group.snippet || translationChanged(group.snippet, result.snippet)) &&
+    translationNumbersMatch(original, result.title + " " + result.snippet) &&
+    translationCaveatsMatch(original, result.title + " " + result.snippet);
+  try {
+    let attempt = await callTranslationModel(env, group.title, group.snippet || "", false);
+    if (attempt.paused) return { status: "pending", paused: true, reason: attempt.reason };
+    if (!valid(attempt.translated)) {
+      attempt = await callTranslationModel(env, group.title, group.snippet || "", true);
+      if (attempt.paused) return { status: "pending", paused: true, reason: attempt.reason };
+      if (!valid(attempt.translated)) {
+        await env.DB.prepare("UPDATE news_groups SET title_id=title,snippet_id=snippet,translation_status='untranslated',translated_at=?,translation_attempts=translation_attempts+2 WHERE id=?")
+          .bind(nowIso(), group.id).run();
+        return { status: "untranslated", retried: true };
+      }
+      await env.DB.prepare("UPDATE news_groups SET title_id=?,snippet_id=?,translation_status='translated',translated_at=?,translation_attempts=translation_attempts+2 WHERE id=?")
+        .bind(attempt.translated.title, attempt.translated.snippet, nowIso(), group.id).run();
+      return { status: "translated", retried: true };
+    }
+    await env.DB.prepare("UPDATE news_groups SET title_id=?,snippet_id=?,translation_status='translated',translated_at=?,translation_attempts=translation_attempts+1 WHERE id=?")
+      .bind(attempt.translated.title, attempt.translated.snippet, nowIso(), group.id).run();
+    return { status: "translated", retried: false };
+  } catch (error) {
+    console.log(JSON.stringify({ level: "warn", phase: "translate", group_id: group.id, message: String(error && error.message || error).slice(0, 300) }));
+    return { status: "pending", paused: true, reason: String(error && error.message || error).slice(0, 200) };
+  }
+}
+async function processTranslationBacklog(env, limit) {
+  const size = Math.max(1, Math.min(20, Number(limit || TRANSLATION_BATCH_SIZE)));
+  const query = await env.DB.prepare("SELECT id,title,snippet,translation_status FROM news_groups WHERE translation_status='pending' ORDER BY latest_published_at DESC,id DESC LIMIT ?").bind(size).all();
+  const rows = query.results || [], results = [];
+  for (const group of rows) {
+    const result = await translateGroup(env, group);
+    results.push({ id: group.id, status: result.status, retried: !!result.retried });
+    if (result.paused) break;
+  }
+  return { selected: rows.length, processed: results.length, results };
+}
+
+
 function json(data, status) {
   return new Response(JSON.stringify(data), { status: status || 200, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 }
@@ -161,10 +260,11 @@ async function ingestItem(env, source, item, groups) {
     if (match.latest_published_at < published) match.latest_published_at = published;
     if (!sourceAlready) match.media_count = Number(match.media_count) + 1;
   } else {
-    const group = await env.DB.prepare("INSERT INTO news_groups(category,title,snippet,first_published_at,latest_published_at,media_count,manual_category,created_at,updated_at) VALUES(?,?,?,?,?,1,0,?,?) RETURNING id")
-      .bind(category, item.title, item.snippet, published, published, stored, stored).first();
+    const nativeLanguage = source.language === "id";
+    const group = await env.DB.prepare("INSERT INTO news_groups(category,title,snippet,first_published_at,latest_published_at,media_count,manual_category,created_at,updated_at,title_id,snippet_id,translation_status) VALUES(?,?,?,?,?,1,0,?,?,?,?,?) RETURNING id")
+      .bind(category, item.title, item.snippet, published, published, stored, stored, nativeLanguage ? item.title : "", nativeLanguage ? item.snippet : "", nativeLanguage ? "native" : "pending").first();
     groupId = group.id;
-    groups.push({ id: groupId, category, title: item.title, snippet: item.snippet, first_published_at: published, latest_published_at: published, media_count: 1, manual_category: 0 });
+    groups.push({ id: groupId, category, title: item.title, snippet: item.snippet, title_id: nativeLanguage ? item.title : "", snippet_id: nativeLanguage ? item.snippet : "", translation_status: nativeLanguage ? "native" : "pending", first_published_at: published, latest_published_at: published, media_count: 1, manual_category: 0 });
   }
   await env.DB.prepare("INSERT INTO news_items(group_id,source_id,title,snippet,url,published_at,stored_at,category) VALUES(?,?,?,?,?,?,?,?)")
     .bind(groupId, source.id, item.title, item.snippet, item.url, published, stored, finalCategory).run();
@@ -200,7 +300,8 @@ async function runIngestion(env) {
   if (!sources.length) {
     const stamp = nowIso();
     await env.DB.prepare("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('last_update_at',?,?)").bind(stamp, stamp).run();
-    return { processed: 0, results: [] };
+    const translations = await processTranslationBacklog(env, TRANSLATION_BATCH_SIZE);
+    return { processed: 0, results: [], translations };
   }
   const cursor = Math.max(0, Number(setting && setting.value || 0)) % sources.length;
   const batch = [];
@@ -216,7 +317,8 @@ async function runIngestion(env) {
   await env.DB.prepare("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('last_update_at',?,?)").bind(stamp, stamp).run();
   await env.DB.prepare("DELETE FROM news_items WHERE published_at < ?").bind(new Date(Date.now() - RETENTION_DAYS * 86400000).toISOString()).run();
   await env.DB.prepare("DELETE FROM news_groups WHERE id NOT IN (SELECT DISTINCT group_id FROM news_items)").run();
-  return { processed: batch.length, results };
+  const translations = await processTranslationBacklog(env, TRANSLATION_BATCH_SIZE);
+  return { processed: batch.length, results, translations };
 }
 async function secureCompare(a, b) {
   if (!a || !b) return false;
@@ -257,7 +359,7 @@ async function getNews(env, category, limit) {
   if (CATEGORIES.includes(category)) { where = "WHERE ng.category=?"; args.push(category); }
   args.push(limit);
   const result = await env.DB.prepare(
-    "SELECT ng.id,ng.category,ng.title,ng.snippet,ng.first_published_at,ng.latest_published_at,ng.media_count,GROUP_CONCAT(DISTINCT rs.name) AS sources,GROUP_CONCAT(DISTINCT ni.url) AS links " +
+    "SELECT ng.id,ng.category,CASE WHEN ng.translation_status IN ('translated','native') AND ng.title_id<>'' THEN ng.title_id ELSE ng.title END AS title,CASE WHEN ng.translation_status IN ('translated','native') THEN ng.snippet_id ELSE ng.snippet END AS snippet,ng.title AS original_title,ng.snippet AS original_snippet,ng.translation_status,ng.first_published_at,ng.latest_published_at,ng.media_count,GROUP_CONCAT(DISTINCT rs.name) AS sources,GROUP_CONCAT(DISTINCT ni.url) AS links " +
     "FROM news_groups ng JOIN news_items ni ON ni.group_id=ng.id JOIN rss_sources rs ON rs.id=ni.source_id " +
     where + " GROUP BY ng.id ORDER BY ng.media_count DESC,ng.latest_published_at DESC LIMIT ?"
   ).bind(...args).all();
@@ -273,7 +375,7 @@ async function plainSummary(request, env) {
   if (!CATEGORIES.includes(category)) return text("Kategori tidak valid. Gunakan kripto, finansial, atau geopolitik.", 400);
   const cutoff = new Date(Date.now() - hours * 3600000).toISOString();
   const rows = await env.DB.prepare(
-    "SELECT ng.id,ng.title,ng.snippet,ng.latest_published_at,ng.media_count,GROUP_CONCAT(DISTINCT rs.name) AS sources " +
+    "SELECT ng.id,CASE WHEN ng.translation_status IN ('translated','native') AND ng.title_id<>'' THEN ng.title_id ELSE ng.title END AS title,CASE WHEN ng.translation_status IN ('translated','native') THEN ng.snippet_id ELSE ng.snippet END AS snippet,ng.translation_status,ng.latest_published_at,ng.media_count,GROUP_CONCAT(DISTINCT rs.name) AS sources " +
     "FROM news_groups ng JOIN news_items ni ON ni.group_id=ng.id JOIN rss_sources rs ON rs.id=ni.source_id " +
     "WHERE ng.category=? AND ng.latest_published_at>=? GROUP BY ng.id ORDER BY ng.media_count DESC,ng.latest_published_at DESC LIMIT ?"
   ).bind(category, cutoff, limit).all();
@@ -283,7 +385,7 @@ async function plainSummary(request, env) {
   if (!items.length) return text(lines[0] + "\n\nTidak ada berita baru");
   items.forEach((item, index) => {
     lines.push("");
-    lines.push((index + 1) + ". " + item.title);
+    lines.push((index + 1) + ". " + (item.translation_status === "untranslated" ? "[belum diterjemahkan] " : item.translation_status === "pending" ? "[menunggu terjemahan] " : "") + item.title);
     if (item.snippet) lines.push(item.snippet);
     lines.push("Sumber: " + (item.sources || "Tidak diketahui"));
     lines.push("Waktu: " + wibDate(item.latest_published_at, false) + " WIB");
@@ -312,7 +414,7 @@ const PAGE = [
 '.wrap{max-width:920px;margin:0 auto;padding:20px 16px 0}.top{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:9px 2px 18px}.brand{display:flex;align-items:center;gap:11px}.logo{width:42px;height:42px;border-radius:14px;background:linear-gradient(135deg,#8cbcff,#4267a7);display:grid;place-items:center;color:#071326;font-weight:900;letter-spacing:-1px}.brand h1{font-size:19px;letter-spacing:1.5px;margin:0}.brand p{margin:1px 0 0;color:var(--muted);font-size:12px}.status{text-align:right;color:var(--muted);font-size:11px}.status strong{display:block;color:var(--green);font-size:12px;font-weight:600}',
 '.intro{background:linear-gradient(145deg,#15243b,#10192a);border:1px solid var(--line);border-radius:20px;padding:18px;margin-bottom:16px}.intro h2{font-size:17px;margin:0 0 4px}.intro p{margin:0;color:var(--muted);font-size:13px}.tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:15px 0 12px}.tab{border:1px solid var(--line);border-radius:13px;background:#0e1727;color:#b7c6da;padding:11px 5px;font-weight:650;font-size:13px}.tab.active{background:#203b60;border-color:#4e79b3;color:#fff}',
 '.toolbar{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:10px 1px 13px}.muted{color:var(--muted);font-size:12px}.btn{border:1px solid var(--line);border-radius:11px;background:#17243a;color:#dbe8fb;padding:9px 12px;font-size:12px;font-weight:650}.btn.primary{background:#24466e;border-color:#426f9f}.feedlist{display:grid;gap:11px}.card{background:linear-gradient(160deg,#121e31,#101827);border:1px solid var(--line);border-radius:17px;padding:15px;box-shadow:0 8px 25px #0002}.meta{display:flex;justify-content:space-between;gap:10px;align-items:center;color:var(--muted);font-size:11px;margin-bottom:8px}.pill{color:#9ec5ff;background:#1b3150;border-radius:999px;padding:4px 8px;font-weight:700;font-size:10px;letter-spacing:.4px}.card h3{font-size:16px;line-height:1.38;margin:0 0 8px;letter-spacing:-.2px}.snippet{color:#b7c5d8;font-size:13px;line-height:1.55;margin:0 0 12px}.sources{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid #26354b;padding-top:10px;color:#a9bad0;font-size:11px}.media{white-space:nowrap;color:var(--green);font-weight:700}.open{color:var(--accent);text-decoration:none;font-size:12px;font-weight:650}.correction{margin-top:12px;border-top:1px dashed #33445e;padding-top:10px;display:none}.admin-on .correction{display:flex;align-items:center;gap:8px}.correction select{min-width:0;flex:1;background:#0b1321;border:1px solid var(--line);color:var(--text);border-radius:9px;padding:8px}.empty{border:1px dashed #34445d;border-radius:16px;padding:28px 16px;text-align:center;color:var(--muted)}',
-'.foot{color:#667892;text-align:center;font-size:11px;margin:22px 0 8px}.admin-panel{display:none;background:#111d30;border:1px solid #496487;border-radius:15px;padding:13px;margin:12px 0}.admin-on .admin-panel{display:block}.admin-panel button{margin:4px 4px 4px 0}.admin-result{white-space:pre-wrap;color:#a9bdd8;font-size:11px;margin-top:8px;max-height:180px;overflow:auto}.spinner{color:var(--muted);padding:24px;text-align:center}@media(min-width:700px){.wrap{padding-top:28px}.card{padding:19px}.card h3{font-size:17px}}',
+'.translation-actions{min-height:20px;margin:-2px 0 8px}.original-toggle{border:1px solid #31445f;border-radius:8px;background:#101b2b;color:#9fc7ff;padding:4px 8px;font-size:10px;font-weight:650}.translation-state{color:#d9b77b;font-size:10px}.foot{color:#667892;text-align:center;font-size:11px;margin:22px 0 8px}.admin-panel{display:none;background:#111d30;border:1px solid #496487;border-radius:15px;padding:13px;margin:12px 0}.admin-on .admin-panel{display:block}.admin-panel button{margin:4px 4px 4px 0}.admin-result{white-space:pre-wrap;color:#a9bdd8;font-size:11px;margin-top:8px;max-height:180px;overflow:auto}.spinner{color:var(--muted);padding:24px;text-align:center}@media(min-width:700px){.wrap{padding-top:28px}.card{padding:19px}.card h3{font-size:17px}}',
 '</style></head><body><main class="wrap"><header class="top"><div class="brand"><div class="logo">B</div><div><h1>BERITA</h1><p>Arsip berita pribadi · sumber terbuka</p></div></div><div class="status"><strong>● ONLINE</strong><span id="updated">Memuat pembaruan…</span></div></header>',
 '<section class="intro"><h2>Berita penting, satu tempat.</h2><p>Arsip judul dan cuplikan pendek dari media pilihan. Berita serupa dikelompokkan dan dihitung jumlah medianya.</p></section>',
 '<nav class="tabs" aria-label="Kategori"><button class="tab active" data-category="kripto">Kripto</button><button class="tab" data-category="finansial">Finansial</button><button class="tab" data-category="geopolitik">Geopolitik</button></nav>',
@@ -323,12 +425,13 @@ const PAGE = [
 'let category="kripto";let adminKey="";let adminOn=false;const labels={kripto:"KRIPTO",finansial:"FINANSIAL",geopolitik:"GEOPOLITIK"};',
 'function esc(v){return String(v||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}',
 'function fmt(v){if(!v)return "Waktu belum tersedia";try{return new Intl.DateTimeFormat("id-ID",{timeZone:"Asia/Jakarta",day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit",hour12:false}).format(new Date(v)).replace(/\\./g,":")+" WIB"}catch(e){return ""}}',
-'function render(items){const root=document.getElementById("feedlist");document.getElementById("count").textContent=items.length+" kelompok berita";if(!items.length){root.innerHTML="<div class=\\"empty\\">Belum ada berita dalam kategori ini.<br>Arsip akan terisi setelah feed RSS lolos pengujian dan jadwal berjalan.</div>";return;}root.innerHTML=items.map(function(x){const sources=(x.sources||"").split(",").filter(Boolean);const link=(x.links||"").split(",")[0]||"#";return "<article class=\\"card\\"><div class=\\"meta\\"><span class=\\"pill\\">"+labels[x.category]+"</span><span>"+esc(fmt(x.latest_published_at))+"</span></div><h3>"+esc(x.title)+"</h3><p class=\\"snippet\\">"+esc(x.snippet)+"</p><div class=\\"sources\\"><span>"+esc(sources.join(" · "))+"</span><span class=\\"media\\">"+Number(x.media_count||sources.length)+" MEDIA</span></div><div style=\\"margin-top:10px\\"><a class=\\"open\\" href=\\""+esc(link)+"\\" target=\\"_blank\\" rel=\\"noopener\\">Buka berita asli ↗</a></div>"+(adminOn?"<div class=\\"correction\\"><span class=\\"muted\\">Koreksi kategori</span><select data-correct=\\""+x.id+"\\"><option value=\\"kripto\\" "+(x.category==="kripto"?"selected":"")+">Kripto</option><option value=\\"finansial\\" "+(x.category==="finansial"?"selected":"")+">Finansial</option><option value=\\"geopolitik\\" "+(x.category==="geopolitik"?"selected":"")+">Geopolitik</option></select></div>":"")+"</article>";}).join("");}',
+'function render(items){const root=document.getElementById("feedlist");document.getElementById("count").textContent=items.length+" kelompok berita";if(!items.length){root.innerHTML="<div class=\\\"empty\\\">Belum ada berita dalam kategori ini.<br>Arsip akan terisi setelah feed RSS lolos pengujian dan jadwal berjalan.</div>";return;}root.innerHTML=items.map(function(x){const sources=(x.sources||"").split(",").filter(Boolean);const link=(x.links||"").split(",")[0]||"#";const translated=x.translation_status==="translated";const original=x.translation_status==="untranslated";const pending=x.translation_status==="pending";const action=translated?"<button class=\\\"original-toggle\\\" data-original-toggle data-original-title=\\\""+esc(x.original_title||"")+"\\\" data-original-snippet=\\\""+esc(x.original_snippet||"")+"\\\">Lihat asli</button>":(original?"<span class=\\\"translation-state\\\">Belum diterjemahkan</span>":(pending?"<span class=\\\"translation-state\\\">Menunggu terjemahan</span>":""));return "<article class=\\\"card\\\"><div class=\\\"meta\\\"><span class=\\\"pill\\\">"+labels[x.category]+"</span><span>"+esc(fmt(x.latest_published_at))+"</span></div><h3 class=\\\"story-title\\\">"+esc(x.title)+"</h3><p class=\\\"snippet story-snippet\\\">"+esc(x.snippet)+"</p><div class=\\\"translation-actions\\\">"+action+"</div><div class=\\\"sources\\\"><span>"+esc(sources.join(" · "))+"</span><span class=\\\"media\\\">"+Number(x.media_count||sources.length)+" MEDIA</span></div><div style=\\\"margin-top:10px\\\"><a class=\\\"open\\\" href=\\\""+esc(link)+"\\\" target=\\\"_blank\\\" rel=\\\"noopener\\\">Buka berita asli ↗</a></div>"+(adminOn?"<div class=\\\"correction\\\"><span class=\\\"muted\\\">Koreksi kategori</span><select data-correct=\\\""+x.id+"\\\"><option value=\\\"kripto\\\" "+(x.category==="kripto"?"selected":"")+">Kripto</option><option value=\\\"finansial\\\" "+(x.category==="finansial"?"selected":"")+">Finansial</option><option value=\\\"geopolitik\\\" "+(x.category==="geopolitik"?"selected":"")+">Geopolitik</option></select></div>":"")+"</article>";}).join("");}',
 'async function load(){const root=document.getElementById("feedlist");root.innerHTML="<div class=\\"spinner\\">Memuat arsip berita…</div>";try{const r=await fetch("/api/news?category="+encodeURIComponent(category)+"&limit=60",{cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);const data=await r.json();render(data.items||[]);document.getElementById("updated").textContent="Update "+(data.last_update_wib||"belum tersedia");}catch(e){root.innerHTML="<div class=\\"empty\\">Gagal memuat data: "+esc(e.message)+"</div>";}}',
 'async function status(){try{const r=await fetch("/api/status",{cache:"no-store"});const d=await r.json();document.getElementById("updated").textContent="Update "+(d.last_update_wib||"belum tersedia");}catch(e){}}',
 'document.querySelectorAll(".tab").forEach(function(b){b.addEventListener("click",function(){category=b.dataset.category;document.querySelectorAll(".tab").forEach(function(t){t.classList.toggle("active",t===b)});load();});});',
 'document.getElementById("refresh").addEventListener("click",function(){load();status();});',
 'document.getElementById("adminToggle").addEventListener("click",function(){if(!adminOn){const k=window.prompt("Masukkan kunci pemilik untuk koreksi kategori dan uji RSS:");if(!k)return;adminKey=k;adminOn=true;document.body.classList.add("admin-on");this.textContent="Keluar mode pemilik";load();}else{adminKey="";adminOn=false;document.body.classList.remove("admin-on");this.textContent="Mode pemilik";load();}});',
+'document.getElementById("feedlist").addEventListener("click",function(e){const btn=e.target.closest("[data-original-toggle]");if(!btn)return;const card=btn.closest(".card");const title=card.querySelector(".story-title");const snippet=card.querySelector(".story-snippet");if(btn.dataset.state==="original"){title.textContent=btn.dataset.translatedTitle;snippet.textContent=btn.dataset.translatedSnippet;btn.dataset.state="translated";btn.textContent="Lihat asli";}else{btn.dataset.translatedTitle=title.textContent;btn.dataset.translatedSnippet=snippet.textContent;title.textContent=btn.dataset.originalTitle;snippet.textContent=btn.dataset.originalSnippet;btn.dataset.state="original";btn.textContent="Lihat terjemahan";}});',
 'document.getElementById("feedlist").addEventListener("change",async function(e){const id=e.target.dataset.correct;if(!id)return;if(!adminKey){alert("Aktifkan mode pemilik terlebih dahulu.");return;}try{const r=await fetch("/admin/category",{method:"POST",headers:{"content-type":"application/json","x-admin-key":adminKey},body:JSON.stringify({group_id:Number(id),category:e.target.value})});const d=await r.json();if(!r.ok)throw new Error(d.error||"Gagal");alert("Kategori berhasil dikoreksi.");load();}catch(err){alert("Koreksi gagal: "+err.message);}});',
 'async function testBatch(n){if(!adminKey){alert("Aktifkan mode pemilik terlebih dahulu.");return;}const out=document.getElementById("adminResult");out.textContent="Menguji feed…";try{const r=await fetch("/admin/test-feeds?batch="+n,{headers:{"x-admin-key":adminKey},cache:"no-store"});const d=await r.json();if(!r.ok)throw new Error(d.error||"Gagal");out.textContent=JSON.stringify(d.results,null,2);}catch(e){out.textContent="Gagal: "+e.message;}}\nasync function runOnce(){if(!adminKey){alert("Aktifkan mode pemilik terlebih dahulu.");return;}const out=document.getElementById("adminResult");out.textContent="Menjalankan satu batch (maksimal tiga feed)…";try{const r=await fetch("/admin/run-once",{method:"POST",headers:{"x-admin-key":adminKey},cache:"no-store"});const d=await r.json();if(!r.ok)throw new Error(d.error||"Gagal");out.textContent=JSON.stringify(d,null,2);}catch(e){out.textContent="Gagal: "+e.message;}}',
 'document.getElementById("test0").addEventListener("click",function(){testBatch(0)});document.getElementById("test1").addEventListener("click",function(){testBatch(1)});document.getElementById("test2").addEventListener("click",function(){testBatch(2)});document.getElementById("runOnce").addEventListener("click",runOnce);',

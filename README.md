@@ -1,0 +1,2 @@
+# ALL-NEWS
+All news
